@@ -50,35 +50,52 @@ def _connect():
     return s
 
 
+def _batches(files):
+    """Split one tender's files into groups that each fit under the size cap."""
+    out, cur, size = [], [], 0
+    for p in files:
+        s = p.stat().st_size
+        if s > MAX_BYTES:
+            print(f"SKIP (too big for email): {p.name} ({s} B)", flush=True)
+            continue
+        if cur and size + s > MAX_BYTES:
+            out.append(cur)
+            cur, size = [], 0
+        cur.append(p)
+        size += s
+    if cur:
+        out.append(cur)
+    return out
+
+
 def send_files(paths):
-    skipped = []
+    # Group by tender (downloads/<eis_id>/<file>) -> one email per tender.
+    groups = {}
+    for p in paths:
+        p = pathlib.Path(p)
+        if p.exists():
+            groups.setdefault(p.parent.name, []).append(p)
+
     with _connect() as s:
         s.login(USER, PASS)
-        sent = 0
-        for p in paths:
-            p = pathlib.Path(p)
-            if not p.exists():
-                continue
-            data = p.read_bytes()
-            if len(data) > MAX_BYTES:
-                skipped.append((p.name, len(data)))
-                print(f"SKIP (too big for email): {p.name} ({len(data)} B)")
-                continue
-            eis_id = p.parent.name
-            msg = EmailMessage()
-            msg["From"] = MAIL_FROM
-            msg["To"] = MAIL_TO
-            msg["Subject"] = f"{TAG} {eis_id} | {p.name}"
-            msg.set_content(f"EIS procurement: {eis_id}\nFile: {p.name}\n")
-            ctype, _ = mimetypes.guess_type(str(p))
-            maintype, subtype = (ctype.split("/", 1) if ctype
-                                 else ("application", "octet-stream"))
-            msg.add_attachment(data, maintype=maintype, subtype=subtype,
-                               filename=p.name)
-            s.send_message(msg)
-            sent += 1
-            print(f"emailed {p.name} ({len(data)} B) -> {MAIL_TO}")
-    print(f"Emailed {sent} file(s).")
-    if skipped:
-        print(f"{len(skipped)} file(s) too large for email; still in the "
-              f"workflow artifact: {[n for n, _ in skipped]}")
+        for eis_id, files in groups.items():
+            batches = _batches(files)
+            for bi, batch in enumerate(batches):
+                suffix = f" (part {bi + 1}/{len(batches)})" if len(batches) > 1 else ""
+                msg = EmailMessage()
+                msg["From"] = MAIL_FROM
+                msg["To"] = MAIL_TO
+                msg["Subject"] = f"{TAG} {eis_id}{suffix}"
+                names = "\n".join(f" - {p.name}" for p in batch)
+                msg.set_content(
+                    f"EIS procurement: {eis_id}\n{len(batch)} file(s):\n{names}\n")
+                for p in batch:
+                    ctype, _ = mimetypes.guess_type(str(p))
+                    maintype, subtype = (ctype.split("/", 1) if ctype
+                                         else ("application", "octet-stream"))
+                    msg.add_attachment(p.read_bytes(), maintype=maintype,
+                                       subtype=subtype, filename=p.name)
+                s.send_message(msg)
+                print(f"emailed tender {eis_id}{suffix}: {len(batch)} file(s) "
+                      f"-> {MAIL_TO}", flush=True)
+    print(f"Emailed {len(groups)} tender(s).", flush=True)
