@@ -126,15 +126,15 @@ def download_for_id(context, page, eis_id):
     n = len(page.query_selector_all(DOWNLOAD_SELECTOR))
     log(f"[{eis_id}] {n} download control(s) found")
 
-    for idx in range(n):
-        cur = page.query_selector_all(DOWNLOAD_SELECTOR)
-        if idx >= len(cur):
-            break
+    anchors = page.query_selector_all(DOWNLOAD_SELECTOR)
+    for idx in range(len(anchors)):
         try:
-            cur[idx].scroll_into_view_if_needed(timeout=2000)
-            cur[idx].click(timeout=CLICK_TIMEOUT)
+            # Fire the anchor's own onclick (viewDocument -> download) via the
+            # DOM. JS .click() works on hidden/zero-size icon anchors, so we
+            # skip Playwright's visibility/scroll checks entirely.
+            anchors[idx].evaluate("e => e.click()")
         except Exception as e:
-            log(f"[{eis_id}] #{idx} click failed: {e}")
+            log(f"[{eis_id}] #{idx} click error: {type(e).__name__}")
         page.wait_for_timeout(SETTLE_MS)
         for pg in list(context.pages):
             if pg is not page:
