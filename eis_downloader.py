@@ -89,6 +89,8 @@ def _ext_for(ct):
     ct = (ct or "").lower()
     if "pdf" in ct:
         return ".pdf"
+    if "asic" in ct:
+        return ".edoc"
     if "zip" in ct:
         return ".zip"
     if "wordprocessing" in ct or "msword" in ct:
@@ -223,6 +225,23 @@ def download_for_id(context, page, eis_id):
                 pg.close()
             except Exception:
                 pass
+
+    # Expand any eDoc / ASiC-E containers into their real documents, so the
+    # delivered files are the actual PDFs, not the signed ZIP wrapper.
+    try:
+        import extract_edoc
+        expanded = []
+        for p in saved:
+            if extract_edoc.is_zip(p) and extract_edoc.is_edoc(p):
+                inner = extract_edoc.extract(p, dest)
+                if inner:
+                    log(f"[{eis_id}] extracted {len(inner)} file(s) from {p.name}")
+                    expanded.extend(inner)
+                    continue
+            expanded.append(p)
+        saved = expanded
+    except Exception as e:
+        log(f"[{eis_id}] edoc extract skipped: {type(e).__name__}")
 
     log(f"[{eis_id}] done — {len(saved)} unique file(s)")
     (dest / "manifest.json").write_text(json.dumps(
