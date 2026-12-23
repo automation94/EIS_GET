@@ -139,30 +139,24 @@ def download_for_id(context, page, eis_id):
         saved.append(path)
         log(f"[{eis_id}] saved {path.name} ({len(data)} B)")
 
-    def on_response(resp):
-        if not _is_file_response(resp):
-            return
+    # Deterministic capture: intercept each document's POST to ViewDocument,
+    # fetch it ourselves (shares the browser session/cookies), save the bytes,
+    # then fulfill so the page carries on. No racing, real filenames.
+    def route_handler(route):
         try:
-            data = resp.body()
+            resp = route.fetch()
             name = (_filename_from_cd(resp.headers.get("content-disposition", ""))
                     or f"{eis_id}_{len(saved) + 1:02d}.pdf")
-            save_bytes(data, name)
+            save_bytes(resp.body(), name)
+            route.fulfill(response=resp)
         except Exception as e:
-            log(f"[{eis_id}] response read error: {type(e).__name__}")
+            log(f"[{eis_id}] capture error: {type(e).__name__}")
+            try:
+                route.continue_()
+            except Exception:
+                pass
 
-    def on_download(dl):
-        try:
-            tmp = dl.path()
-            name = dl.suggested_filename or f"{eis_id}_{len(saved) + 1:02d}.bin"
-            with open(tmp, "rb") as f:
-                save_bytes(f.read(), name)
-        except Exception as e:
-            log(f"[{eis_id}] download error: {type(e).__name__}")
-
-    page.on("response", on_response)
-    page.on("download", on_download)
-    context.on("page", lambda p: (p.on("response", on_response),
-                                  p.on("download", on_download)))
+    context.route("**/Document/ViewDocument**", route_handler)
 
     log(f"[{eis_id}] opening page")
     page.goto(PAGE_URL.format(eis_id), wait_until="domcontentloaded", timeout=60000)
@@ -191,6 +185,10 @@ def download_for_id(context, page, eis_id):
                 pg.close()
             except Exception:
                 pass
+    try:
+        context.unroute("**/Document/ViewDocument**", route_handler)
+    except Exception:
+        pass
 
     log(f"[{eis_id}] done — {len(saved)} file(s)")
     (dest / "manifest.json").write_text(json.dumps(
