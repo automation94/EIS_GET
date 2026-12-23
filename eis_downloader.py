@@ -1,27 +1,25 @@
 """
 EIS attachment downloader.
 
-For each EIS procurement ID, open the public procurement page in a headless
-browser, expand Documents (actuals), click every document, and save the files.
-Optionally deliver by email (-> Power Automate -> SharePoint) or directly to
-SharePoint; see email_out.py / sharepoint.py.
+For each EIS procurement ID, open the public procurement page, expand
+Documents (actuals), and save every document with its real filename.
+Delivery: email (-> Power Automate -> SharePoint) or direct SharePoint.
 
-Design notes (v5):
-  - The document grid is lazy-loaded: the "Documents (actuals)" section is
-    expanded first so its links exist.
-  - Links are found by their JS (`onclick="...viewDocument..."`), language-proof.
-  - Clicking is done via the DOM (JS .click()) so hidden-size icon anchors work.
-  - EIS serves documents INLINE, which never fires a browser "download" event,
-    so files are captured from the server RESPONSE bytes (ViewDocument / any
-    attachment or document content-type). A download handler is also kept as a
-    belt-and-suspenders path. Captures are de-duplicated.
-  - Set ARCHIVE_DOCS=1 to also open Documents (archive).
-  - Logs flush immediately for a live Actions log.
+Design notes (v7):
+  - Grid is lazy-loaded -> expand "Documents (actuals)" first.
+  - Links found by JS (`onclick="...viewDocument..."`), language-proof, and
+    scoped to the actuals table (falls back to all links if scoping fails).
+  - EIS serves docs inline, so bytes are captured by intercepting the POST to
+    /EKEIS/Document/ViewDocument (shares the browser session).
+  - Real filename = the document's Name cell (EIS sends no filename header);
+    extension inferred from content-type. Duplicates dropped by content hash.
+  - Set ARCHIVE_DOCS=1 to also include Documents (archive).
 
 Inputs (first set wins): env EIS_IDS, CLI args, or eis_ids.json.
 Output: downloads/<id>/<files...> + downloads/<id>/manifest.json
 """
 
+import hashlib
 import json
 import os
 import pathlib
@@ -34,6 +32,12 @@ from playwright.sync_api import sync_playwright
 
 PAGE_URL = "https://www.eis.gov.lv/EKEIS/Supplier/Procurement/{}"
 DOWNLOAD_SELECTOR = 'a[onclick*="viewDocument"]'
+# Links inside the first table after the "Documents (actuals)" header.
+ACTUALS_XPATH = (
+    "xpath=//*[normalize-space(text())='Documents (actuals)' or "
+    "normalize-space(text())='Dokumenti (aktuālie)']"
+    "/following::table[1]//a[contains(@onclick,'viewDocument')]"
+)
 OUT_DIR = pathlib.Path("downloads")
 
 COOKIE_TEXTS = ["Iepazinos", "I acknowledge", "Sapratu", "Accept"]
@@ -41,12 +45,8 @@ ACTUALS_TEXTS = ["Documents (actuals)", "Dokumenti (aktuālie)"]
 ARCHIVE_TEXTS = ["Documents (archive)", "Dokumenti (arhīvs)"]
 INCLUDE_ARCHIVE = os.getenv("ARCHIVE_DOCS", "0") == "1"
 
-FILE_CT_HINTS = ("application/pdf", "application/zip", "application/octet-stream",
-                 "application/vnd", "application/msword", "application/x-",
-                 "image/")
-
-SETTLE_MS = 500
-FINAL_SETTLE_MS = 8000
+SETTLE_MS = 700
+FINAL_SETTLE_MS = 6000
 
 
 def log(msg):
@@ -78,15 +78,26 @@ def _filename_from_cd(cd):
     return None
 
 
-def _is_file_response(resp):
-    try:
-        cd = (resp.headers.get("content-disposition") or "").lower()
-        if "attachment" in cd:
-            return True
-        ct = (resp.headers.get("content-type") or "").lower()
-        return any(h in ct for h in FILE_CT_HINTS)
-    except Exception:
-        return False
+def _ext_for(ct):
+    ct = (ct or "").lower()
+    if "pdf" in ct:
+        return ".pdf"
+    if "zip" in ct:
+        return ".zip"
+    if "wordprocessing" in ct or "msword" in ct:
+        return ".docx"
+    if "spreadsheet" in ct or "excel" in ct:
+        return ".xlsx"
+    if "presentation" in ct or "powerpoint" in ct:
+        return ".pptx"
+    if "image/" in ct:
+        return "." + ct.split("/", 1)[1].split(";")[0]
+    return ".bin"
+
+
+def _sanitize(name):
+    name = re.sub(r"\s+", " ", (name or "").strip())
+    return re.sub(r'[\\/:*?"<>|]', "_", name)
 
 
 def _click_text(page, texts, timeout=2500):
@@ -105,33 +116,43 @@ def dismiss_cookie(page):
 
 
 def open_documents(page, eis_id):
-    if page.query_selector(DOWNLOAD_SELECTOR):
-        return
-    if _click_text(page, ACTUALS_TEXTS):
-        log(f"[{eis_id}] opened Documents (actuals)")
-        try:
-            page.wait_for_selector(DOWNLOAD_SELECTOR, timeout=20000)
-        except PWTimeout:
-            log(f"[{eis_id}] grid did not appear after opening actuals")
+    if not page.query_selector(DOWNLOAD_SELECTOR):
+        if _click_text(page, ACTUALS_TEXTS):
+            log(f"[{eis_id}] opened Documents (actuals)")
+            try:
+                page.wait_for_selector(DOWNLOAD_SELECTOR, timeout=20000)
+            except PWTimeout:
+                log(f"[{eis_id}] grid did not appear after opening actuals")
     if INCLUDE_ARCHIVE and _click_text(page, ARCHIVE_TEXTS):
         log(f"[{eis_id}] opened Documents (archive)")
         page.wait_for_timeout(1500)
+
+
+def get_anchors(page):
+    if not INCLUDE_ARCHIVE:
+        scoped = page.query_selector_all(ACTUALS_XPATH)
+        if scoped:
+            return scoped, "actuals"
+    return page.query_selector_all(DOWNLOAD_SELECTOR), "all"
 
 
 def download_for_id(context, page, eis_id):
     dest = OUT_DIR / str(eis_id)
     dest.mkdir(parents=True, exist_ok=True)
     saved = []
-    seen = set()
+    seen_hashes = set()
+    state = {"name": ""}
 
-    def save_bytes(data, name):
+    def save_bytes(data, name_hint, ct):
         if not data or len(data) < 64:
             return
-        key = (name, len(data))
-        if key in seen:
+        h = hashlib.sha256(data).hexdigest()
+        if h in seen_hashes:
             return
-        seen.add(key)
-        name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or f"{eis_id}.bin"
+        seen_hashes.add(h)
+        name = _sanitize(name_hint) or f"{eis_id}_{len(saved) + 1:02d}"
+        if not os.path.splitext(name)[1]:
+            name += _ext_for(ct)
         path = dest / name
         if path.exists():
             path = dest / f"{len(saved) + 1:02d}_{name}"
@@ -139,15 +160,12 @@ def download_for_id(context, page, eis_id):
         saved.append(path)
         log(f"[{eis_id}] saved {path.name} ({len(data)} B)")
 
-    # Deterministic capture: intercept each document's POST to ViewDocument,
-    # fetch it ourselves (shares the browser session/cookies), save the bytes,
-    # then fulfill so the page carries on. No racing, real filenames.
     def route_handler(route):
         try:
             resp = route.fetch()
             name = (_filename_from_cd(resp.headers.get("content-disposition", ""))
-                    or f"{eis_id}_{len(saved) + 1:02d}.pdf")
-            save_bytes(resp.body(), name)
+                    or state["name"] or eis_id)
+            save_bytes(resp.body(), name, resp.headers.get("content-type", ""))
             route.fulfill(response=resp)
         except Exception as e:
             log(f"[{eis_id}] capture error: {type(e).__name__}")
@@ -167,10 +185,15 @@ def download_for_id(context, page, eis_id):
         pass
     open_documents(page, eis_id)
 
-    anchors = page.query_selector_all(DOWNLOAD_SELECTOR)
-    log(f"[{eis_id}] {len(anchors)} download control(s) found")
+    anchors, scope = get_anchors(page)
+    log(f"[{eis_id}] {len(anchors)} download control(s) found ({scope})")
 
     for idx in range(len(anchors)):
+        try:
+            state["name"] = anchors[idx].evaluate(
+                "e => (e.closest('td')?.innerText || '').trim()")
+        except Exception:
+            state["name"] = ""
         try:
             anchors[idx].evaluate("e => e.click()")
         except Exception as e:
@@ -178,7 +201,6 @@ def download_for_id(context, page, eis_id):
         page.wait_for_timeout(SETTLE_MS)
 
     page.wait_for_timeout(FINAL_SETTLE_MS)
-    # Close any extra tabs that opened.
     for pg in list(context.pages):
         if pg is not page:
             try:
@@ -190,7 +212,7 @@ def download_for_id(context, page, eis_id):
     except Exception:
         pass
 
-    log(f"[{eis_id}] done — {len(saved)} file(s)")
+    log(f"[{eis_id}] done — {len(saved)} unique file(s)")
     (dest / "manifest.json").write_text(json.dumps(
         {"eis_id": eis_id, "page": PAGE_URL.format(eis_id),
          "files": [p.name for p in saved]},
@@ -215,9 +237,9 @@ def main():
                 log(f"[{eis_id}] page failed: {e}")
         browser.close()
 
-    log(f"\nTotal downloaded: {len(saved)} file(s)")
+    log(f"\nTotal: {len(saved)} file(s)")
     if not saved:
-        log("No files captured even with response-capture. Paste the log to Claude.")
+        log("No files captured. Paste the log to Claude.")
         return
 
     delivered = False
