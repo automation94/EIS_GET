@@ -2,17 +2,23 @@
 EIS attachment downloader.
 
 For each EIS procurement ID, open the public procurement page in a headless
-browser and save every document. Optionally deliver by email (-> Power Automate
--> SharePoint) or directly to SharePoint; see email_out.py / sharepoint.py.
+browser, expand the Documents (actuals) section, and save every document.
+Optionally deliver by email (-> Power Automate -> SharePoint) or directly to
+SharePoint; see email_out.py / sharepoint.py.
 
-Design notes (v2):
-  - Downloads are JS (click -> POST /EKEIS/Document/ViewDocument -> file). We
-    register a `download` handler and click each control fast, instead of
-    waiting a long per-click timeout. Files that the browser downloads are saved
-    by the handler, including ones opened in a popup tab.
-  - All logs flush immediately so the GitHub Actions log streams live.
+Design notes (v3):
+  - The document grid is lazy-loaded: the "Documents (actuals)" section must be
+    expanded before its rows (and download links) exist. We click it open, then
+    wait for the links.
+  - Download links are found by their JavaScript, not the tooltip text, so it
+    works whether EIS renders in English or Latvian:
+        a[onclick*="viewDocument"]
+  - Clicking a link triggers a file download; a `download` handler saves it
+    (including from a popup tab).
+  - Set ARCHIVE_DOCS=1 to also pull the "Documents (archive)" section.
+  - All logs flush immediately so the Actions log streams live.
 
-Inputs (first one set wins): env EIS_IDS, CLI args, or eis_ids.json.
+Inputs (first set wins): env EIS_IDS, CLI args, or eis_ids.json.
 Output: downloads/<id>/<files...> + downloads/<id>/manifest.json
 """
 
@@ -26,15 +32,17 @@ from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
 PAGE_URL = "https://www.eis.gov.lv/EKEIS/Supplier/Procurement/{}"
-DOWNLOAD_SELECTOR = 'a[title="Lejupielādēt datni/-es"]'
+DOWNLOAD_SELECTOR = 'a[onclick*="viewDocument"]'
 OUT_DIR = pathlib.Path("downloads")
 
 COOKIE_TEXTS = ["Iepazinos", "I acknowledge", "Sapratu", "Accept"]
-SECTION_TEXTS = ["Documents (archive)", "Dokumenti (arhīvs)"]
+ACTUALS_TEXTS = ["Documents (actuals)", "Dokumenti (aktuālie)"]
+ARCHIVE_TEXTS = ["Documents (archive)", "Dokumenti (arhīvs)"]
+INCLUDE_ARCHIVE = os.getenv("ARCHIVE_DOCS", "0") == "1"
 
-CLICK_TIMEOUT = 4000      # ms, clicking the control itself
-SETTLE_MS = 600           # ms, wait after each click for the download to start
-FINAL_SETTLE_MS = 5000    # ms, wait at the end for the last downloads to finish
+CLICK_TIMEOUT = 4000
+SETTLE_MS = 600
+FINAL_SETTLE_MS = 5000
 
 
 def log(msg):
@@ -54,23 +62,35 @@ def load_ids():
     sys.exit(1)
 
 
+def _click_text(page, texts, timeout=2500):
+    for t in texts:
+        try:
+            page.get_by_text(t, exact=False).first.click(timeout=timeout)
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def dismiss_cookie(page):
-    for t in COOKIE_TEXTS:
-        try:
-            page.get_by_text(t, exact=False).first.click(timeout=2000)
-            log("  cookie banner dismissed")
-            return
-        except Exception:
-            continue
+    if _click_text(page, COOKIE_TEXTS, timeout=2000):
+        log("  cookie banner dismissed")
 
 
-def expand_sections(page):
-    for t in SECTION_TEXTS:
+def open_documents(page, eis_id):
+    # Links already present? nothing to do.
+    if page.query_selector(DOWNLOAD_SELECTOR):
+        return
+    # Expand "Documents (actuals)" to trigger the lazy grid load.
+    if _click_text(page, ACTUALS_TEXTS):
+        log(f"[{eis_id}] opened Documents (actuals)")
         try:
-            page.get_by_text(t, exact=False).first.click(timeout=1500)
-            page.wait_for_timeout(400)
-        except Exception:
-            continue
+            page.wait_for_selector(DOWNLOAD_SELECTOR, timeout=20000)
+        except PWTimeout:
+            log(f"[{eis_id}] grid did not appear after opening actuals")
+    if INCLUDE_ARCHIVE and _click_text(page, ARCHIVE_TEXTS):
+        log(f"[{eis_id}] opened Documents (archive)")
+        page.wait_for_timeout(1500)
 
 
 def download_for_id(context, page, eis_id):
@@ -91,7 +111,6 @@ def download_for_id(context, page, eis_id):
         except Exception as e:
             log(f"[{eis_id}] save error: {e}")
 
-    # Catch downloads from the main page and from any popup tab a click opens.
     page.on("download", on_download)
     context.on("page", lambda p: p.on("download", on_download))
 
@@ -99,10 +118,10 @@ def download_for_id(context, page, eis_id):
     page.goto(PAGE_URL.format(eis_id), wait_until="domcontentloaded", timeout=60000)
     dismiss_cookie(page)
     try:
-        page.wait_for_selector(DOWNLOAD_SELECTOR, timeout=15000)
-    except PWTimeout:
-        log(f"[{eis_id}] no download controls visible yet")
-    expand_sections(page)
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    open_documents(page, eis_id)
 
     n = len(page.query_selector_all(DOWNLOAD_SELECTOR))
     log(f"[{eis_id}] {n} download control(s) found")
@@ -112,11 +131,11 @@ def download_for_id(context, page, eis_id):
         if idx >= len(cur):
             break
         try:
+            cur[idx].scroll_into_view_if_needed(timeout=2000)
             cur[idx].click(timeout=CLICK_TIMEOUT)
         except Exception as e:
             log(f"[{eis_id}] #{idx} click failed: {e}")
         page.wait_for_timeout(SETTLE_MS)
-        # Close popup tabs so they don't pile up.
         for pg in list(context.pages):
             if pg is not page:
                 try:
@@ -137,7 +156,7 @@ def download_for_id(context, page, eis_id):
 def main():
     ids = load_ids()
     OUT_DIR.mkdir(exist_ok=True)
-    log(f"EIS IDs: {ids}")
+    log(f"EIS IDs: {ids}  (archive={'on' if INCLUDE_ARCHIVE else 'off'})")
 
     saved = []
     with sync_playwright() as p:
@@ -154,8 +173,7 @@ def main():
     log(f"\nTotal downloaded: {len(saved)} file(s)")
     if not saved:
         log("No files captured. If controls were found but nothing saved, the "
-            "download likely opens inline — tell Claude and we switch to "
-            "response-capture.")
+            "download opens inline — tell Claude and we switch to response-capture.")
         return
 
     delivered = False
