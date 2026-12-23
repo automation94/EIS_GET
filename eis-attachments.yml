@@ -1,0 +1,56 @@
+name: EIS attachments
+
+on:
+  workflow_dispatch:
+    inputs:
+      eis_ids:
+        description: "Comma-separated EIS procurement IDs (optional; else eis_ids.json)"
+        required: false
+        default: ""
+  # GitHub's own cron is unreliable (konkursi was moved off it). Trigger this
+  # the same way: a cron-job.org job that POSTs to the workflow_dispatch API.
+  # Uncomment below only if you accept GitHub's dropped-run risk.
+  # schedule:
+  #   - cron: "30 6 * * 1,4"
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Download EIS attachments
+        env:
+          EIS_IDS: ${{ github.event.inputs.eis_ids }}
+          # Delivery A — email -> Power Automate -> SharePoint (no app reg).
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_SUBJECT_TAG: ${{ secrets.MAIL_SUBJECT_TAG }}
+          # Delivery B — direct SharePoint via Graph (optional; needs app reg).
+          GRAPH_TENANT_ID: ${{ secrets.GRAPH_TENANT_ID }}
+          GRAPH_CLIENT_ID: ${{ secrets.GRAPH_CLIENT_ID }}
+          GRAPH_CLIENT_SECRET: ${{ secrets.GRAPH_CLIENT_SECRET }}
+          SP_SITE: ${{ secrets.SP_SITE }}
+          SP_FOLDER: ${{ secrets.SP_FOLDER }}
+        run: python eis_downloader.py
+
+      - name: Upload artifact (audit / fallback when SharePoint is off)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eis-attachments
+          path: downloads/
+          if-no-files-found: ignore
