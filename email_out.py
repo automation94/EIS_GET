@@ -26,13 +26,14 @@ import smtplib
 import ssl
 from email.message import EmailMessage
 
-HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
-PORT = int(os.getenv("SMTP_PORT", "587"))
-USER = os.getenv("SMTP_USER")
-PASS = os.getenv("SMTP_PASS")
-MAIL_TO = os.getenv("MAIL_TO")
+# Unset GitHub secrets arrive as "" (not absent), so coalesce empties.
+HOST = os.getenv("SMTP_HOST") or "smtp.gmail.com"
+PORT = int(os.getenv("SMTP_PORT") or "587")
+USER = os.getenv("SMTP_USER") or None
+PASS = os.getenv("SMTP_PASS") or None
+MAIL_TO = os.getenv("MAIL_TO") or None
 MAIL_FROM = os.getenv("MAIL_FROM") or USER
-TAG = os.getenv("MAIL_SUBJECT_TAG", "[EIS-DOC]")
+TAG = os.getenv("MAIL_SUBJECT_TAG") or "[EIS-DOC]"
 
 MAX_BYTES = 24 * 1024 * 1024  # skip files that would bust the mailbox limit
 
