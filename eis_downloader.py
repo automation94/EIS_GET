@@ -2,21 +2,21 @@
 EIS attachment downloader.
 
 For each EIS procurement ID, open the public procurement page in a headless
-browser, expand the Documents (actuals) section, and save every document.
+browser, expand Documents (actuals), click every document, and save the files.
 Optionally deliver by email (-> Power Automate -> SharePoint) or directly to
 SharePoint; see email_out.py / sharepoint.py.
 
-Design notes (v3):
-  - The document grid is lazy-loaded: the "Documents (actuals)" section must be
-    expanded before its rows (and download links) exist. We click it open, then
-    wait for the links.
-  - Download links are found by their JavaScript, not the tooltip text, so it
-    works whether EIS renders in English or Latvian:
-        a[onclick*="viewDocument"]
-  - Clicking a link triggers a file download; a `download` handler saves it
-    (including from a popup tab).
-  - Set ARCHIVE_DOCS=1 to also pull the "Documents (archive)" section.
-  - All logs flush immediately so the Actions log streams live.
+Design notes (v5):
+  - The document grid is lazy-loaded: the "Documents (actuals)" section is
+    expanded first so its links exist.
+  - Links are found by their JS (`onclick="...viewDocument..."`), language-proof.
+  - Clicking is done via the DOM (JS .click()) so hidden-size icon anchors work.
+  - EIS serves documents INLINE, which never fires a browser "download" event,
+    so files are captured from the server RESPONSE bytes (ViewDocument / any
+    attachment or document content-type). A download handler is also kept as a
+    belt-and-suspenders path. Captures are de-duplicated.
+  - Set ARCHIVE_DOCS=1 to also open Documents (archive).
+  - Logs flush immediately for a live Actions log.
 
 Inputs (first set wins): env EIS_IDS, CLI args, or eis_ids.json.
 Output: downloads/<id>/<files...> + downloads/<id>/manifest.json
@@ -27,6 +27,7 @@ import os
 import pathlib
 import re
 import sys
+import urllib.parse
 
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
@@ -40,9 +41,12 @@ ACTUALS_TEXTS = ["Documents (actuals)", "Dokumenti (aktuālie)"]
 ARCHIVE_TEXTS = ["Documents (archive)", "Dokumenti (arhīvs)"]
 INCLUDE_ARCHIVE = os.getenv("ARCHIVE_DOCS", "0") == "1"
 
-CLICK_TIMEOUT = 4000
-SETTLE_MS = 600
-FINAL_SETTLE_MS = 5000
+FILE_CT_HINTS = ("application/pdf", "application/zip", "application/octet-stream",
+                 "application/vnd", "application/msword", "application/x-",
+                 "image/")
+
+SETTLE_MS = 500
+FINAL_SETTLE_MS = 8000
 
 
 def log(msg):
@@ -62,6 +66,29 @@ def load_ids():
     sys.exit(1)
 
 
+def _filename_from_cd(cd):
+    if not cd:
+        return None
+    m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I)
+    if m:
+        return urllib.parse.unquote(m.group(1).strip().strip('"'))
+    m = re.search(r'filename="?([^";]+)"?', cd, re.I)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def _is_file_response(resp):
+    try:
+        cd = (resp.headers.get("content-disposition") or "").lower()
+        if "attachment" in cd:
+            return True
+        ct = (resp.headers.get("content-type") or "").lower()
+        return any(h in ct for h in FILE_CT_HINTS)
+    except Exception:
+        return False
+
+
 def _click_text(page, texts, timeout=2500):
     for t in texts:
         try:
@@ -78,10 +105,8 @@ def dismiss_cookie(page):
 
 
 def open_documents(page, eis_id):
-    # Links already present? nothing to do.
     if page.query_selector(DOWNLOAD_SELECTOR):
         return
-    # Expand "Documents (actuals)" to trigger the lazy grid load.
     if _click_text(page, ACTUALS_TEXTS):
         log(f"[{eis_id}] opened Documents (actuals)")
         try:
@@ -97,22 +122,47 @@ def download_for_id(context, page, eis_id):
     dest = OUT_DIR / str(eis_id)
     dest.mkdir(parents=True, exist_ok=True)
     saved = []
+    seen = set()
+
+    def save_bytes(data, name):
+        if not data or len(data) < 64:
+            return
+        key = (name, len(data))
+        if key in seen:
+            return
+        seen.add(key)
+        name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or f"{eis_id}.bin"
+        path = dest / name
+        if path.exists():
+            path = dest / f"{len(saved) + 1:02d}_{name}"
+        path.write_bytes(data)
+        saved.append(path)
+        log(f"[{eis_id}] saved {path.name} ({len(data)} B)")
+
+    def on_response(resp):
+        if not _is_file_response(resp):
+            return
+        try:
+            data = resp.body()
+            name = (_filename_from_cd(resp.headers.get("content-disposition", ""))
+                    or f"{eis_id}_{len(saved) + 1:02d}.pdf")
+            save_bytes(data, name)
+        except Exception as e:
+            log(f"[{eis_id}] response read error: {type(e).__name__}")
 
     def on_download(dl):
         try:
+            tmp = dl.path()
             name = dl.suggested_filename or f"{eis_id}_{len(saved) + 1:02d}.bin"
-            name = re.sub(r'[\\/:*?"<>|]', "_", name)
-            path = dest / name
-            if path.exists():
-                path = dest / f"{len(saved) + 1:02d}_{name}"
-            dl.save_as(str(path))
-            saved.append(path)
-            log(f"[{eis_id}] saved {path.name} ({path.stat().st_size} B)")
+            with open(tmp, "rb") as f:
+                save_bytes(f.read(), name)
         except Exception as e:
-            log(f"[{eis_id}] save error: {e}")
+            log(f"[{eis_id}] download error: {type(e).__name__}")
 
+    page.on("response", on_response)
     page.on("download", on_download)
-    context.on("page", lambda p: p.on("download", on_download))
+    context.on("page", lambda p: (p.on("response", on_response),
+                                  p.on("download", on_download)))
 
     log(f"[{eis_id}] opening page")
     page.goto(PAGE_URL.format(eis_id), wait_until="domcontentloaded", timeout=60000)
@@ -123,29 +173,26 @@ def download_for_id(context, page, eis_id):
         pass
     open_documents(page, eis_id)
 
-    n = len(page.query_selector_all(DOWNLOAD_SELECTOR))
-    log(f"[{eis_id}] {n} download control(s) found")
-
     anchors = page.query_selector_all(DOWNLOAD_SELECTOR)
+    log(f"[{eis_id}] {len(anchors)} download control(s) found")
+
     for idx in range(len(anchors)):
         try:
-            # Fire the anchor's own onclick (viewDocument -> download) via the
-            # DOM. JS .click() works on hidden/zero-size icon anchors, so we
-            # skip Playwright's visibility/scroll checks entirely.
             anchors[idx].evaluate("e => e.click()")
         except Exception as e:
             log(f"[{eis_id}] #{idx} click error: {type(e).__name__}")
         page.wait_for_timeout(SETTLE_MS)
-        for pg in list(context.pages):
-            if pg is not page:
-                try:
-                    pg.close()
-                except Exception:
-                    pass
 
     page.wait_for_timeout(FINAL_SETTLE_MS)
-    log(f"[{eis_id}] done — {len(saved)} file(s)")
+    # Close any extra tabs that opened.
+    for pg in list(context.pages):
+        if pg is not page:
+            try:
+                pg.close()
+            except Exception:
+                pass
 
+    log(f"[{eis_id}] done — {len(saved)} file(s)")
     (dest / "manifest.json").write_text(json.dumps(
         {"eis_id": eis_id, "page": PAGE_URL.format(eis_id),
          "files": [p.name for p in saved]},
@@ -172,8 +219,7 @@ def main():
 
     log(f"\nTotal downloaded: {len(saved)} file(s)")
     if not saved:
-        log("No files captured. If controls were found but nothing saved, the "
-            "download opens inline — tell Claude and we switch to response-capture.")
+        log("No files captured even with response-capture. Paste the log to Claude.")
         return
 
     delivered = False
