@@ -2,17 +2,21 @@
 EIS attachment downloader.
 
 For each EIS procurement ID, open the public procurement page, expand
-Documents (actuals), and save every document with its real filename.
+Documents (actuals), click each document, and save the REAL file bytes.
 Delivery: email (-> Power Automate -> SharePoint) or direct SharePoint.
 
-Design notes (v7):
+Design notes (v8):
   - Grid is lazy-loaded -> expand "Documents (actuals)" first.
-  - Links found by JS (`onclick="...viewDocument..."`), language-proof, and
-    scoped to the actuals table (falls back to all links if scoping fails).
-  - EIS serves docs inline, so bytes are captured by intercepting the POST to
-    /EKEIS/Document/ViewDocument (shares the browser session).
-  - Real filename = the document's Name cell (EIS sends no filename header);
-    extension inferred from content-type. Duplicates dropped by content hash.
+  - Links found by JS (`onclick="...viewDocument..."`), language-proof, scoped
+    to the actuals table (falls back to all links).
+  - Clicking (viewDocument) returns an HTML wrapper, not the file, and then the
+    browser fetches the actual document. So we DO NOT intercept ViewDocument;
+    instead we capture any real FILE response (content-disposition attachment,
+    or a document content-type: pdf/zip/office/octet-stream) from the main page
+    or any popup it opens. Wrapper/HTML and tiny error stubs (<1 KB) are ignored.
+  - Browser downloads (attachment) are also saved via a download handler.
+  - Real filename from content-disposition, else the document's Name cell;
+    duplicates dropped by content hash.
   - Set ARCHIVE_DOCS=1 to also include Documents (archive).
 
 Inputs (first set wins): env EIS_IDS, CLI args, or eis_ids.json.
@@ -32,7 +36,6 @@ from playwright.sync_api import sync_playwright
 
 PAGE_URL = "https://www.eis.gov.lv/EKEIS/Supplier/Procurement/{}"
 DOWNLOAD_SELECTOR = 'a[onclick*="viewDocument"]'
-# Links inside the first table after the "Documents (actuals)" header.
 ACTUALS_XPATH = (
     "xpath=//*[normalize-space(text())='Documents (actuals)' or "
     "normalize-space(text())='Dokumenti (aktuālie)']"
@@ -45,8 +48,12 @@ ACTUALS_TEXTS = ["Documents (actuals)", "Dokumenti (aktuālie)"]
 ARCHIVE_TEXTS = ["Documents (archive)", "Dokumenti (arhīvs)"]
 INCLUDE_ARCHIVE = os.getenv("ARCHIVE_DOCS", "0") == "1"
 
-SETTLE_MS = 700
-FINAL_SETTLE_MS = 6000
+FILE_CT_HINTS = ("application/pdf", "application/zip", "application/octet-stream",
+                 "application/vnd", "application/msword", "application/x-",
+                 "image/")
+MIN_BYTES = 1024
+SETTLE_MS = 1000
+FINAL_SETTLE_MS = 8000
 
 
 def log(msg):
@@ -90,8 +97,6 @@ def _ext_for(ct):
         return ".xlsx"
     if "presentation" in ct or "powerpoint" in ct:
         return ".pptx"
-    if "image/" in ct:
-        return "." + ct.split("/", 1)[1].split(";")[0]
     return ".bin"
 
 
@@ -140,16 +145,16 @@ def download_for_id(context, page, eis_id):
     dest = OUT_DIR / str(eis_id)
     dest.mkdir(parents=True, exist_ok=True)
     saved = []
-    seen_hashes = set()
+    seen = set()
     state = {"name": ""}
 
     def save_bytes(data, name_hint, ct):
-        if not data or len(data) < 64:
+        if not data or len(data) < MIN_BYTES:
             return
         h = hashlib.sha256(data).hexdigest()
-        if h in seen_hashes:
+        if h in seen:
             return
-        seen_hashes.add(h)
+        seen.add(h)
         name = _sanitize(name_hint) or f"{eis_id}_{len(saved) + 1:02d}"
         if not os.path.splitext(name)[1]:
             name += _ext_for(ct)
@@ -160,21 +165,32 @@ def download_for_id(context, page, eis_id):
         saved.append(path)
         log(f"[{eis_id}] saved {path.name} ({len(data)} B)")
 
-    def route_handler(route):
+    def on_response(resp):
         try:
-            resp = route.fetch()
-            name = (_filename_from_cd(resp.headers.get("content-disposition", ""))
-                    or state["name"] or eis_id)
-            save_bytes(resp.body(), name, resp.headers.get("content-type", ""))
-            route.fulfill(response=resp)
-        except Exception as e:
-            log(f"[{eis_id}] capture error: {type(e).__name__}")
-            try:
-                route.continue_()
-            except Exception:
-                pass
+            cd = resp.headers.get("content-disposition", "") or ""
+            ct = resp.headers.get("content-type", "") or ""
+            is_file = ("attachment" in cd.lower()
+                       or any(h in ct.lower() for h in FILE_CT_HINTS))
+            if not is_file:
+                return
+            data = resp.body()
+            name = (_filename_from_cd(cd) or state["name"]
+                    or f"{eis_id}_{len(saved) + 1:02d}")
+            save_bytes(data, name, ct)
+        except Exception:
+            pass
 
-    context.route("**/Document/ViewDocument**", route_handler)
+    def on_download(dl):
+        try:
+            with open(dl.path(), "rb") as f:
+                save_bytes(f.read(), dl.suggested_filename or state["name"], "")
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    page.on("download", on_download)
+    context.on("page", lambda p: (p.on("response", on_response),
+                                  p.on("download", on_download)))
 
     log(f"[{eis_id}] opening page")
     page.goto(PAGE_URL.format(eis_id), wait_until="domcontentloaded", timeout=60000)
@@ -207,10 +223,6 @@ def download_for_id(context, page, eis_id):
                 pg.close()
             except Exception:
                 pass
-    try:
-        context.unroute("**/Document/ViewDocument**", route_handler)
-    except Exception:
-        pass
 
     log(f"[{eis_id}] done — {len(saved)} unique file(s)")
     (dest / "manifest.json").write_text(json.dumps(
